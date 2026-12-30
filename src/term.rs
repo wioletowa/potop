@@ -255,6 +255,8 @@ pub enum Event {
     Modifier,
     /// Answer to `ask_colors`: 0 to 15, `FG` or `BG`.
     Color(u8, u32),
+    /// Everything asked by `ask_colors` has been answered or ignored.
+    Answered,
     /// The terminal reports bare modifier keys.
     Keys(bool),
     Enter,
@@ -311,6 +313,7 @@ pub fn parse(buf: &[u8]) -> Vec<Event> {
                 b'B' => ev.push(Event::Down),
                 b'C' => ev.push(Event::Right),
                 b'D' => ev.push(Event::Left),
+                b'c' if args.starts_with('?') => ev.push(Event::Answered),
                 b'Z' => ev.push(Event::BackTab),
                 b'P' => ev.push(Event::F(1)),
                 b'Q' => ev.push(Event::F(2)),
@@ -369,7 +372,8 @@ pub const BG: u8 = 17;
 /// Asks for the 16 colours, text and background. Terminals that do not know this stay silent.
 pub fn ask_colors() {
     let mut q: String = (0..16).map(|i| format!("\x1b]4;{i};?\x1b\\")).collect();
-    q.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+    // The last one is "what are you": its answer means that no more colours will come.
+    q.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c");
     write_all(&q);
 }
 
@@ -560,6 +564,7 @@ mod tests {
         for cut in 1..27 {
             assert_eq!(unfinished(&all[..cut]), cut < 26, "{cut}");
         }
+        assert_eq!(parse(b"\x1b[?62;4c"), [Event::Answered]);
         assert!(unfinished(b"\x1b[<0;1") && !unfinished(b"\x1b[A") && !unfinished(b"abc"));
     }
     #[test]

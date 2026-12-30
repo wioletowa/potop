@@ -3,7 +3,9 @@
 use crate::util::{num, read};
 use libc::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::collections::HashMap;
+use crate::worker::{Slot, Worker};
 use std::ffi::CString;
+use std::sync::{Arc, Mutex};
 
 type Dev = *mut c_void;
 type U32Fn = unsafe extern "C" fn(Dev, *mut c_uint) -> c_int;
@@ -24,7 +26,7 @@ struct Nvml {
     lib: *mut c_void,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Reading {
     pub name: String,
     pub driver: String,
@@ -184,6 +186,7 @@ pub fn parse_fdinfo(s: &str) -> Option<FdInfo> {
 #[derive(Default)]
 pub struct Drm {
     fds: HashMap<i32, Vec<String>>,
+    found: Slot<Vec<(i32, Vec<String>)>>,
     prev: HashMap<(String, u64), Vec<(String, u64)>>,
     turn: usize,
     /// Busy share per PCI device and engine.
@@ -194,21 +197,24 @@ pub struct Drm {
 /// Every process has its descriptors listed once in this many ticks.
 const ROUNDS: usize = 10;
 
+fn drm_files(pid: i32) -> Vec<String> {
+    let mut v = vec![];
+    for e in std::fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten() {
+        if std::fs::read_link(e.path()).is_ok_and(|l| l.starts_with("/dev/dri")) {
+            v.extend(e.file_name().into_string());
+        }
+    }
+    v
+}
+
 impl Drm {
-    pub fn tick(&mut self, pids: &[i32], dt: f64) {
+    pub fn tick(&mut self, w: &mut Worker, pids: &[i32], dt: f64) {
         self.turn += 1;
-        for &p in pids {
-            let new = !self.fds.contains_key(&p);
-            if !new && (p as usize + self.turn) % ROUNDS != 0 {
-                continue;
-            }
-            let mut v = vec![];
-            for e in std::fs::read_dir(format!("/proc/{p}/fd")).into_iter().flatten().flatten() {
-                if std::fs::read_link(e.path()).is_ok_and(|l| l.starts_with("/dev/dri")) {
-                    v.extend(e.file_name().into_string());
-                }
-            }
-            self.fds.insert(p, v);
+        self.fds.extend(self.found.take().into_iter().flatten());
+        if !self.found.busy() {
+            let due = |p: &&i32| !self.fds.contains_key(p) || (**p as usize + self.turn) % ROUNDS == 0;
+            let due: Vec<i32> = pids.iter().filter(due).copied().collect();
+            self.found.ask(w, move || due.into_iter().map(|p| (p, drm_files(p))).collect());
         }
         self.engines.clear();
         self.procs.clear();
@@ -238,6 +244,7 @@ impl Drm {
     }
 }
 
+#[derive(Clone)]
 pub struct Card {
     pub pci: String,
     pub node: String,
@@ -286,7 +293,8 @@ fn pci_name(vendor: &str, device: &str) -> Option<String> {
 ///
 /// Readings also keep a card with runtime power management awake, so after `IDLE` quiet ones
 /// the card is left alone for `REST` readings and gets a chance to suspend.
-pub struct Nvidia {
+#[derive(Default)]
+struct NvidiaState {
     failed: bool,
     quiet: u32,
     resting: u32,
@@ -298,12 +306,27 @@ const EVERY: u32 = 3;
 const IDLE: u32 = 5;
 const REST: u32 = 20;
 
+/// Asks the card from the background thread.
+#[derive(Default)]
+pub struct Nvidia {
+    state: Arc<Mutex<NvidiaState>>,
+    slot: Slot<Option<Reading>>,
+    last: Option<Option<Reading>>,
+}
+
 impl Nvidia {
-    pub fn new() -> Self {
-        Nvidia { failed: false, quiet: 0, resting: 0, turn: 0, last_sample: 0, last: None }
+    /// Outer `None`: no answer yet. Inner `None`: asleep or not readable.
+    pub fn poll(&mut self, w: &mut Worker, c: &Card, shown: bool, procs: bool) -> Option<Option<&Reading>> {
+        self.last = self.slot.take().or(self.last.take());
+        let (state, c) = (self.state.clone(), c.clone());
+        self.slot.ask(w, move || state.lock().unwrap().poll(&c, shown, procs).cloned());
+        self.last.as_ref().map(|r| r.as_ref())
     }
+}
+
+impl NvidiaState {
     /// `None`: asleep or not readable. `shown`: the card's page is open, read everything every time.
-    pub fn poll(&mut self, c: &Card, shown: bool, procs: bool) -> Option<&Reading> {
+    fn poll(&mut self, c: &Card, shown: bool, procs: bool) -> Option<&Reading> {
         let first = self.turn == 0;
         self.turn += 1;
         if !first && !shown && self.turn % EVERY != 0 {
@@ -351,7 +374,7 @@ impl Source {
     pub fn of(c: &Card) -> Self {
         let driver = std::fs::read_link(format!("{}/device/driver", c.node)).unwrap_or_default();
         match c.vendor.as_str() {
-            "0x10de" => Source::Nvidia(Nvidia::new()),
+            "0x10de" => Source::Nvidia(Nvidia::default()),
             // The old `radeon` driver has none of these files.
             "0x1002" if driver.ends_with("amdgpu") => Source::Amd(Amd::default()),
             _ => Source::Counters,

@@ -6,6 +6,7 @@ mod term;
 mod theme;
 mod ui;
 mod util;
+mod worker;
 
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -56,11 +57,10 @@ fn main() {
         // A short wait for the answer, so that the first frame already has the right colours.
         app.ask_colors = false;
         term::ask_colors();
-        for _ in 0..5 {
+        let until = Instant::now() + std::time::Duration::from_millis(100);
+        // Every terminal answers the last question, so a silent one does not cost the whole wait.
+        while app.wants_colors() && !app.answered && Instant::now() < until {
             term::wait(20).into_iter().flatten().for_each(|e| app.event(e));
-            if !app.wants_colors() {
-                break;
-            }
         }
     }
     while !app.quit && !term::QUIT.load(Ordering::Relaxed) {

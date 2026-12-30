@@ -129,6 +129,7 @@ pub struct App {
     pub native: Native,
     pub truecolor: bool,
     pub ask_colors: bool,
+    pub answered: bool,
     asked: u32,
     last_ask: Option<Instant>,
     tab: usize,
@@ -166,6 +167,7 @@ pub struct App {
     msg: Option<(String, Instant)>,
     child: Option<std::process::Child>,
     hits: Vec<(Rect, Hit)>,
+    born: Instant,
     last: Option<Instant>,
     last_text: Option<Instant>,
     last_slow: Option<Instant>,
@@ -181,12 +183,12 @@ impl App {
     pub fn new(set: Settings) -> Self {
         let mut a = App {
             sys: Sys::new(), procs: Procs::default(), desk: None, set, theme: theme::BLACK, theme_time: None,
-            term_colors: [None; 18], native: Native::No, truecolor: true, ask_colors: false, asked: 0, last_ask: None, tab: 0,
+            term_colors: [None; 18], native: Native::No, truecolor: true, ask_colors: false, answered: false, asked: 0, last_ask: None, tab: 0,
             dev: "cpu".into(), scroll: 0, rows: vec![], sel: None, touched: false, top: 0, fits: 1, follow: true, open: HashSet::new(), tree: false, sort: 2,
             reverse: false, query: String::new(), typing: false, dialog: None, menu: None, page: 0, help: false, info: None, paused: false,
             ctrl_alone: false, ctrl_works: false,
             closed: HashSet::new(), net: String::new(), msg: None, child: None,
-            hits: vec![], last: None, last_text: None, last_slow: None, next_data: Instant::now(),
+            hits: vec![], born: Instant::now(), last: None, last_text: None, last_slow: None, next_data: Instant::now(),
             next_procs: Instant::now(), next: Instant::now(), suspend: false, quit: false, persist: true,
         };
         a.load_theme(true);
@@ -249,10 +251,11 @@ impl App {
         let since = |t: Option<Instant>| t.map_or(1.0, |t| (now - t).as_secs_f64()).max(0.01);
         let passed = |t: Option<Instant>, ms: u128| t.is_none_or(|t| (now - t).as_millis() + 20 >= ms);
         let mut ids = vec![];
-        if now >= self.next_data {
+        let news = self.sys.news();
+        if now >= self.next_data || news {
             let t = Tick {
                 dt: since(self.last), dt_text: since(self.last_text), dt_slow: since(self.last_slow),
-                text: passed(self.last_text, TEXT_MS), slow: passed(self.last_slow, SLOW_MS),
+                text: news || passed(self.last_text, TEXT_MS), slow: news || passed(self.last_slow, SLOW_MS),
             };
             self.last = Some(now);
             if t.slow {
@@ -269,6 +272,10 @@ impl App {
             }
             // A steady beat, unless this tick came late.
             self.next_data = (self.next_data + step).max(now + step / 2);
+            if self.born.elapsed() < Duration::from_millis(500) {
+                // Slow sensors answer soon after the start.
+                self.next_data = self.next_data.min(now + Duration::from_millis(100));
+            }
         }
         if self.listing() && now >= self.next_procs {
             if ids.is_empty() {
@@ -751,6 +758,10 @@ impl App {
                     self.load_theme(false);
                 }
                 // An answer is not a key: Ctrl may still be alone.
+                return self.ctrl_alone = alone;
+            }
+            Event::Answered => {
+                self.answered = true;
                 return self.ctrl_alone = alone;
             }
             Event::Keys(v) => return self.ctrl_works = v,

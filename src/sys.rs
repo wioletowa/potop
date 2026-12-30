@@ -1,5 +1,6 @@
 //! Devices of the Performance tab, all described by one generic structure.
 use crate::gpu::{cards, intel_clock, Card, Drm, Source};
+use crate::worker::{Sensors, Worker};
 use crate::util::{bits, bytes, list, nice, num, read};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -134,6 +135,10 @@ fn device<'a>(v: &'a mut Vec<Device>, kind: Kind, key: &str, graphs: &[(&'static
         i
     });
     v[i].seen = true;
+    // Some graphs are only known after the first reading of a slow sensor.
+    for (t, n) in graphs.iter().skip(v[i].graphs.len()) {
+        v[i].graphs.push(Graph::new(t, *n));
+    }
     &mut v[i]
 }
 
@@ -148,6 +153,7 @@ struct Hw {
     name: String,
     dir: String,
     device: String,
+    fans: Vec<usize>,
 }
 
 /// The previous counters for graphs (every tick) and for numbers (twice a second at most).
@@ -184,6 +190,9 @@ struct Net {
 
 #[derive(Default)]
 pub struct Sys {
+    worker: Worker,
+    sensors: Sensors,
+    news: u32,
     pub devices: Vec<Device>,
     pub cores: Vec<Graph>,
     pub ncpu: usize,
@@ -223,7 +232,8 @@ impl Sys {
         for n in list("/sys/class/hwmon") {
             let dir = format!("/sys/class/hwmon/{n}");
             let device = std::fs::canonicalize(format!("{dir}/device")).map(|p| p.display().to_string());
-            s.hw.push(Hw { name: read(format!("{dir}/name")).unwrap_or_default(), device: device.unwrap_or_default(), dir });
+            let fans = (1..=8).filter(|i| Path::new(&format!("{dir}/fan{i}_input")).exists()).collect();
+            s.hw.push(Hw { fans, name: read(format!("{dir}/name")).unwrap_or_default(), device: device.unwrap_or_default(), dir });
         }
         s.cards = cards().into_iter().map(|c| { let s = Source::of(&c); (c, s) }).collect();
         s.static_cpu();
@@ -284,6 +294,7 @@ impl Sys {
             self.fans();
             self.batteries();
             self.gpus(t.dt_slow, pids, shown, apps);
+            self.sensors.refresh(&mut self.worker);
             self.devices.retain(|d| d.seen);
         }
         let ease = (t.dt / 0.4).min(1.0);
@@ -293,6 +304,12 @@ impl Sys {
                 g.push(&[last + (to - last) * ease]);
             }
         }
+    }
+
+    /// Right after the start a slow answer has come in: worth showing at once.
+    pub fn news(&mut self) -> bool {
+        let n = self.worker.done().min(3);
+        std::mem::replace(&mut self.news, n) != n
     }
 
     /// Disks, interfaces and temperatures: things that rarely change.
@@ -310,7 +327,7 @@ impl Sys {
             }
             let dev = std::fs::canonicalize(format!("{b}/device")).map(|p| p.display().to_string()).unwrap_or_default();
             let temp = self.hw.iter().find(|h| h.device == dev && !dev.is_empty())
-                .and_then(|h| num(format!("{}/temp1_input", h.dir))).map(|t| t / 1000.0);
+                .and_then(|h| self.sensors.num(format!("{}/temp1_input", h.dir))).map(|t| t / 1000.0);
             let rot = num(format!("{b}/queue/rotational")) == Some(1.0);
             let ty = if name.starts_with("nvme") { "NVMe" } else if rot { "HDD" } else { "SSD" };
             let model = read(format!("{b}/device/model")).unwrap_or_default();
@@ -335,7 +352,7 @@ impl Sys {
 
     fn hw_temp(&self, names: &[&str]) -> Option<f64> {
         let h = names.iter().find_map(|n| self.hw.iter().find(|h| h.name == *n))?;
-        num(format!("{}/temp1_input", h.dir)).map(|t| t / 1000.0)
+        self.sensors.num(format!("{}/temp1_input", h.dir)).map(|t| t / 1000.0)
     }
 
     fn cpu(&mut self, tick: Tick, procs: usize) {
@@ -595,12 +612,12 @@ impl Sys {
         let mut n = 0;
         // Fans of AMD cards are on the page of the card: reading them here would keep it awake.
         for h in self.hw.iter().filter(|h| h.name != "amdgpu") {
-            for i in 1..=8 {
-                let Some(rpm) = num(format!("{}/fan{i}_input", h.dir)) else { continue };
+            for &i in &h.fans {
+                let Some(rpm) = self.sensors.num(format!("{}/fan{i}_input", h.dir)) else { continue };
                 let key = format!("fan-{n}");
-                let label = read(format!("{}/fan{i}_label", h.dir)).or_else(|| read(format!("{}/temp{i}_label", h.dir)));
-                let t = num(format!("{}/temp{i}_input", h.dir)).filter(|t| *t > 0.0).map(|t| t / 1000.0);
-                let pwm = num(format!("{}/pwm{i}", h.dir)).map(|p| p / 255.0);
+                let label = self.sensors.read(format!("{}/fan{i}_label", h.dir)).or_else(|| self.sensors.read(format!("{}/temp{i}_label", h.dir)));
+                let t = self.sensors.num(format!("{}/temp{i}_input", h.dir)).filter(|t| *t > 0.0).map(|t| t / 1000.0);
+                let pwm = self.sensors.num(format!("{}/pwm{i}", h.dir)).map(|p| p / 255.0);
                 let d = device(&mut self.devices, Kind::Fan, &key,
                     &[("Fan speed", 1), ("Temperature", 1)][..1 + t.is_some() as usize]);
                 d.title = format!("Fan {n}");
@@ -629,7 +646,7 @@ impl Sys {
         let mut n = 0;
         for name in list("/sys/class/power_supply") {
             let b = format!("/sys/class/power_supply/{name}");
-            let g = |f: &str| num(format!("{b}/{f}"));
+            let g = |f: &str| self.sensors.num(format!("{b}/{f}"));
             if read(format!("{b}/type")).as_deref() != Some("Battery")
                 || read(format!("{b}/scope")).as_deref() == Some("Device") {
                 continue;
@@ -641,14 +658,14 @@ impl Sys {
                 &[("Charge", 1), ("Power", 1)]);
             d.title = format!("Battery {n}");
             n += 1;
-            d.model = read(format!("{b}/model_name")).unwrap_or(name);
+            d.model = self.sensors.read(format!("{b}/model_name")).unwrap_or(name);
             d.lines = [d.model.clone(), format!("{cap:.0}%")];
             d.graphs[0].target = Some(cap / 100.0);
             d.graphs[1].target = Some(watts);
             d.graphs[1].scale = Scale::Auto(10.0, 1.0, |v| format!("{v:.0} W"));
             d.big = vec![
                 ("Charge", format!("{cap:.0}%")),
-                ("Status", read(format!("{b}/status")).unwrap_or_default()),
+                ("Status", self.sensors.read(format!("{b}/status")).unwrap_or_default()),
                 ("Power", format!("{watts:.1} W")),
             ];
             let full = g("energy_full").or(g("charge_full"));
@@ -660,7 +677,7 @@ impl Sys {
             if let Some(c) = g("cycle_count").filter(|c| *c > 0.0) {
                 d.small.push(("Cycles", format!("{c:.0}")));
             }
-            if let Some(t) = read(format!("{b}/technology")) {
+            if let Some(t) = self.sensors.read(format!("{b}/technology")) {
                 d.small.push(("Technology", t));
             }
         }
@@ -668,7 +685,7 @@ impl Sys {
 
     fn gpus(&mut self, dt: f64, pids: &[i32], shown: &str, apps: bool) {
         if self.cards.iter().any(|c| !matches!(c.1, Source::Nvidia(_))) {
-            self.drm.tick(pids, dt);
+            self.drm.tick(&mut self.worker, pids, dt);
         }
         self.gpu_procs.clone_from(&self.drm.procs);
         for (i, (c, source)) in self.cards.iter_mut().enumerate() {
@@ -682,7 +699,13 @@ impl Sys {
                 d.model.clone_from(&c.name);
             }
             let reading = match source {
-                Source::Nvidia(n) => Some(n.poll(c, key == shown, apps)),
+                Source::Nvidia(n) => match n.poll(&mut self.worker, c, key == shown, apps) {
+                    None => {
+                        d.lines[0].clone_from(&d.model);
+                        continue;
+                    }
+                    r => r,
+                },
                 Source::Amd(a) => Some(a.poll(c, e)),
                 Source::Counters => None,
             };

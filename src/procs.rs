@@ -1,6 +1,7 @@
 //! Processes: reading, grouping into applications, tree, signals.
 use crate::util::read;
 use std::collections::{HashMap, HashSet};
+use crate::worker::{Slot, Worker};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default, Debug)]
@@ -101,11 +102,14 @@ fn kill_path() -> &'static str {
 pub struct Procs {
     pub all: HashMap<i32, Proc>,
     last: Option<Instant>,
+    worker: Worker,
+    /// PID, start time, and PSS or `None` where the kernel refuses.
+    measured: Slot<Vec<(i32, u64, Option<f64>)>>,
 }
 
 /// Time per tick given to exact memory readings: the kernel walks page tables for each.
 const BUDGET: Duration = Duration::from_millis(15);
-const FIRST_BUDGET: Duration = Duration::from_millis(60);
+const FIRST_BUDGET: Duration = Duration::from_millis(400);
 
 impl Procs {
     /// True while CPU shares or exact memory are not there yet, so the next tick should come sooner.
@@ -176,38 +180,41 @@ impl Procs {
 
     fn measure(&mut self) -> bool {
         let now = Instant::now();
-        let mut due: Vec<(f64, i32)> = vec![];
+        for (pid, start, pss) in self.measured.take().into_iter().flatten() {
+            let Some(p) = self.all.get_mut(&pid).filter(|p| p.start == start) else { continue };
+            match pss {
+                Some(v) => (p.pss, p.measured) = (Some((v, p.rss)), Some(now)),
+                None => p.denied = true,
+            }
+        }
+        let mut due: Vec<(f64, i32, u64)> = vec![];
         for p in self.all.values().filter(|p| !p.denied && p.rss > 0.0) {
             match (p.pss, p.measured) {
                 (Some((_, r)), Some(t)) => {
                     let (age, moved) = ((now - t).as_secs_f64(), (p.rss - r).abs());
                     if age > 60.0 || age > 5.0 && moved > 4e6 {
-                        due.push((moved + age * 1e4, p.pid));
+                        due.push((moved + age * 1e4, p.pid, p.start));
                     }
                 }
-                _ => due.push((1e15 + p.rss, p.pid)),
+                _ => due.push((1e15 + p.rss, p.pid, p.start)),
             }
         }
         due.sort_by(|a, b| b.0.total_cmp(&a.0));
         let first = due.first().is_some_and(|d| d.0 >= 1e15);
-        let budget = if first { FIRST_BUDGET } else { BUDGET };
-        for (_, pid) in due {
-            if now.elapsed() > budget {
-                return first;
-            }
-            let p = self.all.get_mut(&pid).unwrap();
-            match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
-                Ok(s) => {
-                    if let Some(v) = parse_pss(&s) {
-                        p.pss = Some((v, p.rss));
-                    }
-                    p.measured = Some(Instant::now());
-                }
-                Err(_) => p.denied = true,
-            }
+        if !due.is_empty() {
+            let budget = if first { FIRST_BUDGET } else { BUDGET };
+            self.measured.ask(&mut self.worker, move || {
+                let t = Instant::now();
+                let list = due.into_iter().take_while(|_| t.elapsed() < budget);
+                list.map(|(_, pid, start)| (pid, start, pss(pid))).collect()
+            });
         }
-        false
+        first
     }
+}
+
+fn pss(pid: i32) -> Option<f64> {
+    parse_pss(&std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?)
 }
 
 #[derive(Default)]
@@ -543,7 +550,9 @@ mod tests {
     #[ignore = "prints this machine's groups"]
     fn print_groups() {
         let mut ps = Procs::default();
-        while ps.tick(&pids(), 1, &HashMap::new()) {}
+        while ps.tick(&pids(), 1, &HashMap::new()) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let mut g = groups(&ps.all, &Desktop::load());
         assert_eq!(g.iter().map(|g| g.pids.len()).sum::<usize>(), ps.all.len());
         g.retain(|g| g.app);
@@ -569,7 +578,9 @@ mod tests {
     fn own_memory_is_exact() {
         let me = std::process::id() as i32;
         let mut ps = Procs::default();
-        ps.tick(&[me], 1, &HashMap::new());
+        while ps.tick(&[me], 1, &HashMap::new()) || !ps.all[&me].exact() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let p = &ps.all[&me];
         assert!(p.exact() && p.mem() > 0.0 && p.mem() <= p.rss);
     }
