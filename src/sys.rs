@@ -1,5 +1,5 @@
 //! Devices of the Performance tab, all described by one generic structure.
-use crate::gpu::{cards, intel_clock, Card, Drm, Nvidia};
+use crate::gpu::{cards, intel_clock, Card, Drm, Source};
 use crate::util::{bits, bytes, list, nice, num, read};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -202,7 +202,7 @@ pub struct Sys {
     nets: Vec<Net>,
     net_prev: HashMap<String, Rate<[f64; 2]>>,
     hw: Vec<Hw>,
-    cards: Vec<(Card, Option<Nvidia>)>,
+    cards: Vec<(Card, Source)>,
 }
 
 fn cpu_times(l: &str) -> (u64, u64) {
@@ -225,7 +225,7 @@ impl Sys {
             let device = std::fs::canonicalize(format!("{dir}/device")).map(|p| p.display().to_string());
             s.hw.push(Hw { name: read(format!("{dir}/name")).unwrap_or_default(), device: device.unwrap_or_default(), dir });
         }
-        s.cards = cards().into_iter().map(|c| { let n = (c.vendor == "0x10de").then(Nvidia::new); (c, n) }).collect();
+        s.cards = cards().into_iter().map(|c| { let s = Source::of(&c); (c, s) }).collect();
         s.static_cpu();
         s
     }
@@ -593,7 +593,8 @@ impl Sys {
 
     fn fans(&mut self) {
         let mut n = 0;
-        for h in &self.hw {
+        // Fans of AMD cards are on the page of the card: reading them here would keep it awake.
+        for h in self.hw.iter().filter(|h| h.name != "amdgpu") {
             for i in 1..=8 {
                 let Some(rpm) = num(format!("{}/fan{i}_input", h.dir)) else { continue };
                 let key = format!("fan-{n}");
@@ -666,21 +667,27 @@ impl Sys {
     }
 
     fn gpus(&mut self, dt: f64, pids: &[i32], shown: &str, apps: bool) {
-        if self.cards.iter().any(|c| c.0.vendor != "0x10de") {
+        if self.cards.iter().any(|c| !matches!(c.1, Source::Nvidia(_))) {
             self.drm.tick(pids, dt);
         }
         self.gpu_procs.clone_from(&self.drm.procs);
-        for (i, (c, nv)) in self.cards.iter_mut().enumerate() {
+        for (i, (c, source)) in self.cards.iter_mut().enumerate() {
             let key = format!("gpu-{}", c.pci);
-            let two = nv.is_some() as usize;
+            let two = !matches!(source, Source::Counters) as usize;
+            let e = self.drm.engines.get(&c.pci);
             let d = device(&mut self.devices, Kind::Gpu, &key,
                 &[("Utilization", 1), ("Memory usage", 1)][..1 + two]);
             d.title = format!("GPU {i}");
             if d.model.is_empty() {
                 d.model.clone_from(&c.name);
             }
-            if let Some(nv) = nv {
-                let Some(r) = nv.poll(c, key == shown, apps) else {
+            let reading = match source {
+                Source::Nvidia(n) => Some(n.poll(c, key == shown, apps)),
+                Source::Amd(a) => Some(a.poll(c, e)),
+                Source::Counters => None,
+            };
+            if let Some(reading) = reading {
+                let Some(r) = reading else {
                     d.off = true;
                     d.lines = [d.model.clone(), "Asleep".into()];
                     d.graphs[0].target = Some(0.0);
@@ -713,9 +720,9 @@ impl Sys {
                 add("Temperature", r.temp, &|v| format!("{v:.0} °C"));
                 add("Encode", r.enc, &|v| format!("{v:.0}%"));
                 add("Decode", r.dec, &|v| format!("{v:.0}%"));
-                d.small = vec![("Driver", format!("nvidia {}", r.driver)), ("PCI", c.pci.clone())];
+                d.small = vec![("Driver", r.driver.clone()), ("PCI", c.pci.clone())];
+                d.small.extend(r.more.iter().cloned());
             } else {
-                let e = self.drm.engines.get(&c.pci);
                 let of = |k: &str| e.and_then(|e| e.get(k)).copied().unwrap_or(0.0).min(1.0);
                 let u = e.into_iter().flatten().fold(0.0f64, |a, b| a.max(*b.1)).min(1.0);
                 d.lines = [d.model.clone(), pct(u)];
@@ -796,6 +803,23 @@ mod tests {
             device(&mut v, k, n, &[]);
         }
         assert_eq!(v.iter().map(|d| d.key.as_str()).collect::<String>(), "cabg");
+    }
+    #[test]
+    fn amd_page() {
+        use crate::gpu::tests::{fake_amd, DGPU};
+        let c = fake_amd("page", &DGPU);
+        let node = c.node.clone();
+        let mut s = Sys::default();
+        s.cards = vec![(Card { pci: c.pci.clone(), node: node.clone(), vendor: c.vendor.clone(), name: c.name.clone() }, Source::of(&c))];
+        s.gpus(1.0, &[], "", true);
+        let d = &s.devices[0];
+        assert_eq!((d.model.as_str(), d.lines[1].as_str(), d.off, d.graphs.len()), ("Navi", "37% (51 °C)", false, 2));
+        assert!(d.big.contains(&("Memory", "4.00 GiB / 16.0 GiB".into())) && d.big.contains(&("Power", "87.0 W".into())));
+        assert!(d.small.contains(&("Driver", "amdgpu".into())));
+        std::fs::write(format!("{node}/device/power/runtime_status"), "suspended").unwrap();
+        s.gpus(1.0, &[], "", true);
+        assert_eq!((s.devices[0].off, s.devices[0].lines[1].as_str()), (true, "Asleep"));
+        std::fs::remove_dir_all(node).unwrap();
     }
     #[test]
     fn live_machine() {

@@ -1,4 +1,5 @@
-//! NVIDIA through NVML loaded at run time, Intel through DRM fdinfo counters.
+//! NVIDIA through NVML loaded at run time, AMD through files of the amdgpu driver,
+//! Intel and the load of single processes through DRM fdinfo counters.
 use crate::util::{num, read};
 use libc::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::collections::HashMap;
@@ -36,6 +37,8 @@ pub struct Reading {
     pub enc: Option<f64>,
     pub dec: Option<f64>,
     pub procs: Vec<(i32, f32)>,
+    /// Lines only some drivers have.
+    pub more: Vec<(&'static str, String)>,
 }
 
 impl Nvml {
@@ -85,6 +88,7 @@ impl Nvml {
             let drv: unsafe extern "C" fn(*mut c_char, c_uint) -> c_int = self.sym(c"nvmlSystemGetDriverVersion")?;
             if drv(buf.as_mut_ptr(), 96) == 0 {
                 r.driver = std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into();
+                r.driver.insert_str(0, "nvidia ");
             }
             let mut u = [0 as c_uint; 2];
             let util: unsafe extern "C" fn(Dev, *mut [c_uint; 2]) -> c_int =
@@ -155,16 +159,24 @@ pub struct FdInfo {
 
 pub fn parse_fdinfo(s: &str) -> Option<FdInfo> {
     let mut f = FdInfo::default();
+    let mut groups: Vec<(&str, u64)> = vec![];
     for (k, v) in s.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k, v.trim())) {
         match k {
             "drm-pdev" => f.pdev = v.into(),
             "drm-client-id" => f.client = v.parse().ok()?,
+            _ if k.starts_with("drm-engine-capacity-") => {
+                groups.push((&k["drm-engine-capacity-".len()..], v.parse().ok().filter(|n| *n > 0)?));
+            }
             _ => {
                 if let (Some(e), Some(ns)) = (k.strip_prefix("drm-engine-"), v.strip_suffix(" ns")) {
                     f.engines.push((e.into(), ns.trim().parse().ok()?));
                 }
             }
         }
+    }
+    // Several equal engines share one counter: 100% is all of them busy.
+    for (e, ns) in &mut f.engines {
+        *ns /= groups.iter().find(|g| g.0 == *e).map_or(1, |g| g.1);
     }
     (!f.engines.is_empty()).then_some(f)
 }
@@ -327,18 +339,177 @@ impl Nvidia {
     }
 }
 
+/// Where the numbers of a card come from.
+pub enum Source {
+    Nvidia(Nvidia),
+    Amd(Amd),
+    /// Only what processes report in fdinfo.
+    Counters,
+}
+
+impl Source {
+    pub fn of(c: &Card) -> Self {
+        let driver = std::fs::read_link(format!("{}/device/driver", c.node)).unwrap_or_default();
+        match c.vendor.as_str() {
+            "0x10de" => Source::Nvidia(Nvidia::new()),
+            // The old `radeon` driver has none of these files.
+            "0x1002" if driver.ends_with("amdgpu") => Source::Amd(Amd::default()),
+            _ => Source::Counters,
+        }
+    }
+}
+
+/// Reading some of the files wakes a sleeping card or keeps it awake, so it gets pauses like NVIDIA does.
+#[derive(Default)]
+pub struct Amd {
+    quiet: u32,
+    resting: u32,
+    last: Option<Reading>,
+}
+const AMD_IDLE: u32 = 15;
+const AMD_REST: u32 = 60;
+
+impl Amd {
+    /// `None`: asleep. `engines`: busy shares from fdinfo, used where the driver gives no total.
+    pub fn poll(&mut self, c: &Card, engines: Option<&HashMap<String, f64>>) -> Option<&Reading> {
+        let dir = format!("{}/device", c.node);
+        if read(format!("{dir}/power/runtime_status")).as_deref() == Some("suspended") {
+            (self.last, self.resting) = (None, 0);
+            return None;
+        }
+        if self.resting > 0 {
+            self.resting -= 1;
+            return self.last.as_ref();
+        }
+        let r = amd(&dir, engines);
+        let auto = read(format!("{dir}/power/control")).as_deref() == Some("auto");
+        self.quiet = if auto && r.util == 0.0 { self.quiet + 1 } else { 0 };
+        if self.quiet >= AMD_IDLE {
+            (self.quiet, self.resting) = (0, AMD_REST);
+        }
+        self.last = Some(r);
+        self.last.as_ref()
+    }
+}
+
+fn amd(dir: &str, engines: Option<&HashMap<String, f64>>) -> Reading {
+    use crate::util::bytes;
+    let g = |f: &str| num(format!("{dir}/{f}"));
+    let hw = crate::util::list(format!("{dir}/hwmon")).first().map(|h| format!("{dir}/hwmon/{h}")).unwrap_or_default();
+    let h = |f: &str| num(format!("{hw}/{f}"));
+    let busy = |name: &str| {
+        let all = engines?.iter().filter(|e| e.0 == name || e.0.strip_prefix(name).is_some_and(|r| r.starts_with('_')));
+        all.map(|e| *e.1).reduce(f64::max).map(|v| v.min(1.0) * 100.0)
+    };
+    let most = || engines.into_iter().flatten().fold(0.0f64, |a, b| a.max(*b.1));
+    let mut more = vec![];
+    let mut add = |l, v: Option<String>| more.extend(v.map(|v| (l, v)));
+    // Chips differ in which sensors they have, so the driver's labels decide.
+    let sensor = |label: &str| {
+        let i = (1..=3).find(|i| read(format!("{hw}/temp{i}_label")).as_deref() == Some(label))?;
+        h(&format!("temp{i}_input")).map(|t| t / 1000.0)
+    };
+    add("Hot spot", sensor("junction").map(|t| format!("{t:.0} °C")));
+    add("Memory temp", sensor("mem").map(|t| format!("{t:.0} °C")));
+    add("Memory speed", h("freq2_input").map(|f| format!("{:.0} MHz", f / 1e6)));
+    add("Memory bus", g("mem_busy_percent").map(|v| format!("{v:.0}%")));
+    add("Shared memory", g("mem_info_gtt_used").zip(g("mem_info_gtt_total")).map(|(u, t)| format!("{} / {}", bytes(u), bytes(t))));
+    add("Fan", h("fan1_input").map(|v| format!("{v:.0} RPM")));
+    add("Power limit", h("power1_cap").filter(|v| *v > 0.0).map(|v| format!("{:.0} W", v / 1e6)));
+    Reading {
+        driver: "amdgpu".into(),
+        util: g("gpu_busy_percent").map_or_else(most, |v| v / 100.0).clamp(0.0, 1.0),
+        mem_used: g("mem_info_vram_used").unwrap_or(0.0),
+        mem_total: g("mem_info_vram_total").unwrap_or(0.0),
+        temp: sensor("edge").or_else(|| h("temp1_input").map(|t| t / 1000.0)),
+        // Newer chips have only the momentary value.
+        watts: h("power1_average").or_else(|| h("power1_input")).map(|w| w / 1e6),
+        clock: h("freq1_input").map(|f| f / 1e6),
+        enc: busy("enc"),
+        dec: busy("dec"),
+        more,
+        ..Reading::default()
+    }
+}
+
 pub fn intel_clock(c: &Card) -> Option<f64> {
     num(format!("{}/gt_act_freq_mhz", c.node))
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     #[test]
     fn fdinfo() {
         let f = parse_fdinfo("pos:\t0\ndrm-client-id:\t42\ndrm-pdev:\t0000:00:02.0\ndrm-engine-render:\t150 ns\n").unwrap();
         assert_eq!(f, FdInfo { pdev: "0000:00:02.0".into(), client: 42, engines: vec![("render".into(), 150)] });
         assert!(parse_fdinfo("pos:\t0\n").is_none());
+    }
+    #[test]
+    fn equal_engines_share_a_counter() {
+        let s = "drm-driver:\tamdgpu\ndrm-client-id:\t7\ndrm-pdev:\t0000:03:00.0\ndrm-engine-gfx:\t900 ns\n\
+                 drm-engine-compute:\t400 ns\ndrm-engine-capacity-compute:\t4\n";
+        assert_eq!(parse_fdinfo(s).unwrap().engines, [("gfx".into(), 900), ("compute".into(), 100)]);
+    }
+
+    /// The driver's files in a temporary folder: there is no AMD card to test on.
+    pub fn fake_amd(name: &str, files: &[(&str, &str)]) -> Card {
+        let node = std::env::temp_dir().join(format!("potop-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&node);
+        for (f, v) in files {
+            let f = node.join("device").join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, format!("{v}\n")).unwrap();
+        }
+        std::os::unix::fs::symlink("/x/drivers/amdgpu", node.join("device/driver")).unwrap();
+        Card { pci: "0000:03:00.0".into(), node: node.display().to_string(), vendor: "0x1002".into(), name: "Navi".into() }
+    }
+    pub const DGPU: [(&str, &str); 18] = [
+        ("power/control", "auto"), ("power/runtime_status", "active"), ("gpu_busy_percent", "37"),
+        ("mem_busy_percent", "12"), ("mem_info_vram_total", "17163091968"), ("mem_info_vram_used", "4290772992"),
+        ("mem_info_gtt_total", "16777216000"), ("mem_info_gtt_used", "104857600"),
+        ("hwmon/hwmon3/temp1_label", "edge"), ("hwmon/hwmon3/temp1_input", "51000"),
+        ("hwmon/hwmon3/temp2_label", "junction"), ("hwmon/hwmon3/temp2_input", "63000"),
+        ("hwmon/hwmon3/power1_average", "87000000"), ("hwmon/hwmon3/power1_cap", "203000000"),
+        ("hwmon/hwmon3/freq1_input", "2105000000"), ("hwmon/hwmon3/freq2_input", "1000000000"),
+        ("hwmon/hwmon3/fan1_input", "1340"), ("hwmon/hwmon3/name", "amdgpu"),
+    ];
+    #[test]
+    fn amd_desktop_card() {
+        let c = fake_amd("dgpu", &DGPU);
+        let Source::Amd(mut a) = Source::of(&c) else { panic!("not taken for amdgpu") };
+        let r = a.poll(&c, None).unwrap();
+        assert_eq!((r.util, r.temp, r.watts, r.clock), (0.37, Some(51.0), Some(87.0), Some(2105.0)));
+        assert_eq!((r.mem_used, r.mem_total), (4290772992.0, 17163091968.0));
+        for l in [("Hot spot", "63 °C"), ("Memory speed", "1000 MHz"), ("Fan", "1340 RPM"), ("Power limit", "203 W")] {
+            assert!(r.more.contains(&(l.0, l.1.into())), "{l:?} in {:?}", r.more);
+        }
+        assert!(!r.more.iter().any(|l| l.0 == "Memory temp"));
+        std::fs::remove_dir_all(&c.node).unwrap();
+    }
+    #[test]
+    fn amd_integrated_without_total() {
+        let c = fake_amd("apu", &[("hwmon/hwmon1/temp1_input", "44000"), ("hwmon/hwmon1/power1_input", "9000000")]);
+        let e = HashMap::from([("gfx".to_string(), 0.4), ("enc_1".into(), 0.6), ("dec".into(), 0.1)]);
+        let r = amd(&format!("{}/device", c.node), Some(&e));
+        assert_eq!((r.util, r.temp, r.watts, r.enc, r.dec), (0.6, Some(44.0), Some(9.0), Some(60.0), Some(10.0)));
+        assert!(r.more.is_empty() && r.clock.is_none());
+        std::fs::remove_dir_all(&c.node).unwrap();
+    }
+    #[test]
+    fn idle_amd_is_left_alone() {
+        let c = fake_amd("idle", &DGPU);
+        let set = |f: &str, v: &str| std::fs::write(format!("{}/device/{f}", c.node), v).unwrap();
+        let mut a = Amd::default();
+        set("gpu_busy_percent", "0");
+        (0..AMD_IDLE).for_each(|_| assert_eq!(a.poll(&c, None).unwrap().util, 0.0));
+        // Not read during the pause.
+        set("gpu_busy_percent", "80");
+        (0..AMD_REST).for_each(|_| assert_eq!(a.poll(&c, None).unwrap().util, 0.0));
+        assert_eq!(a.poll(&c, None).unwrap().util, 0.8);
+        set("power/runtime_status", "suspended");
+        assert!(a.poll(&c, None).is_none());
+        std::fs::remove_dir_all(&c.node).unwrap();
     }
     #[test]
     fn sample_layout() {
