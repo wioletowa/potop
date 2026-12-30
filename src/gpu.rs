@@ -263,11 +263,43 @@ pub fn cards() -> Vec<Card> {
         else { continue };
         let pci = std::fs::canonicalize(format!("{node}/device")).ok();
         let pci = pci.and_then(|p| Some(p.file_name()?.to_str()?.to_string())).unwrap_or_default();
-        let name = pci_name(vendor.trim_start_matches("0x"), id.trim_start_matches("0x")).unwrap_or(id);
+        let (maker, d) = (vendor.trim_start_matches("0x"), id.trim_start_matches("0x"));
+        // One AMD number covers several models, only the revision tells which.
+        let revision = read(format!("{node}/device/revision")).filter(|_| maker == "1002");
+        let exact = revision.and_then(|r| {
+            let paths = [option_env!("POTOP_AMD_IDS").unwrap_or(""), "/usr/share/libdrm/amdgpu.ids"];
+            amd_name(&paths.iter().find_map(read)?, d, r.trim_start_matches("0x"))
+        });
+        let name = exact.or_else(|| pci_name(maker, d)).unwrap_or(id);
         v.push(Card { pci, node, vendor, name });
     }
     v.sort_by(|a, b| a.pci.cmp(&b.pci));
     v
+}
+
+/// Lines of libdrm's list: `73BF,\tC1,\tAMD Radeon RX 6800 XT`.
+fn amd_name(list: &str, device: &str, revision: &str) -> Option<String> {
+    list.lines().find_map(|l| {
+        let mut f = l.splitn(3, ',').map(str::trim);
+        let same = f.next()?.eq_ignore_ascii_case(device) && f.next()?.eq_ignore_ascii_case(revision);
+        f.next().filter(|n| same && !n.is_empty()).map(String::from)
+    })
+}
+
+/// `CoffeeLake-H GT2 (UHD Graphics 630)` is sold as the part in brackets.
+pub fn short_name(s: &str) -> String {
+    // The bracket that the last one closes: names may have brackets of their own inside.
+    let mut depth = 0;
+    let open = s.char_indices().rev().find(|(_, c)| {
+        depth += (*c == ')') as i32 - (*c == '(') as i32;
+        depth == 0
+    });
+    let inner = open.filter(|_| s.ends_with(')')).map(|(i, _)| &s[i + 1..s.len() - 1]);
+    let mut n = inner.map(str::trim).filter(|r| !r.is_empty()).unwrap_or(s.trim());
+    for maker in ["NVIDIA ", "AMD ", "Intel "] {
+        n = n.strip_prefix(maker).unwrap_or(n);
+    }
+    n.to_string()
 }
 
 fn pci_name(vendor: &str, device: &str) -> Option<String> {
@@ -533,6 +565,24 @@ pub mod tests {
         set("power/runtime_status", "suspended");
         assert!(a.poll(&c, None).is_none());
         std::fs::remove_dir_all(&c.node).unwrap();
+    }
+    #[test]
+    fn names_people_know() {
+        for (full, short) in [
+            ("CoffeeLake-H GT2 (UHD Graphics 630)", "UHD Graphics 630"),
+            ("Navi 21 (Radeon RX 6800/6800 XT / 6900 XT)", "Radeon RX 6800/6800 XT / 6900 XT"),
+            ("NVIDIA GeForce RTX 3060", "GeForce RTX 3060"),
+            ("Quadro T2000", "Quadro T2000"),
+            ("GB20B (RTX Spark N1X (6144-core Blackwell RTX GPU))", "RTX Spark N1X (6144-core Blackwell RTX GPU)"),
+            ("RV350/M10 (Mobility Radeon 9600 (PRO) / 9700)", "Mobility Radeon 9600 (PRO) / 9700"),
+            ("Odd ()", "Odd ()"),
+            ("0x3e9b", "0x3e9b"),
+        ] {
+            assert_eq!(short_name(full), short);
+        }
+        let list = "# comment\n1.0.0\n73BF,\tC0,\tAMD Radeon RX 6900 XT\n73BF,\tC1,\tAMD Radeon RX 6800 XT\n";
+        assert_eq!(amd_name(list, "73bf", "c1").as_deref(), Some("AMD Radeon RX 6800 XT"));
+        assert_eq!(amd_name(list, "73bf", "ff"), None);
     }
     #[test]
     fn sample_layout() {

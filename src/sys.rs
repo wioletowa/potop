@@ -699,14 +699,15 @@ impl Sys {
             let e = self.drm.engines.get(&c.pci);
             let d = device(&mut self.devices, Kind::Gpu, &key,
                 &[("Utilization", 1), ("Memory usage", 1)][..1 + two]);
-            d.title = format!("GPU {i}");
             if d.model.is_empty() {
                 d.model.clone_from(&c.name);
             }
+            d.title = crate::gpu::short_name(&d.model);
+            let number = format!("GPU {i}");
             let reading = match source {
                 Source::Nvidia(n) => match n.poll(&mut self.worker, c, key == shown, apps) {
                     None => {
-                        d.lines[0].clone_from(&d.model);
+                        d.lines[0] = number;
                         continue;
                     }
                     r => r,
@@ -717,7 +718,7 @@ impl Sys {
             if let Some(reading) = reading {
                 let Some(r) = reading else {
                     d.off = true;
-                    d.lines = [d.model.clone(), "Asleep".into()];
+                    d.lines = [number, "Asleep".into()];
                     d.graphs[0].target = Some(0.0);
                     d.graphs[1].target = Some(0.0);
                     d.big = vec![("Status", "Asleep or no driver access".into())];
@@ -726,11 +727,12 @@ impl Sys {
                 d.off = false;
                 if !r.name.is_empty() {
                     d.model.clone_from(&r.name);
+                    d.title = crate::gpu::short_name(&d.model);
                 }
                 for (p, u) in &r.procs {
                     *self.gpu_procs.entry(*p).or_default() += u;
                 }
-                d.lines = [d.model.clone(), pct(r.util) + &temp(r.temp)];
+                d.lines = [number, pct(r.util) + &temp(r.temp)];
                 d.graphs[0].target = Some(r.util);
                 d.graphs[1].target = Some(r.mem_used);
                 d.graphs[1].scale = Scale::Fixed(r.mem_total.max(1.0), bytes(r.mem_total));
@@ -753,7 +755,7 @@ impl Sys {
             } else {
                 let of = |k: &str| e.and_then(|e| e.get(k)).copied().unwrap_or(0.0).min(1.0);
                 let u = e.into_iter().flatten().fold(0.0f64, |a, b| a.max(*b.1)).min(1.0);
-                d.lines = [d.model.clone(), pct(u)];
+                d.lines = [number, pct(u)];
                 d.graphs[0].target = Some(u);
                 d.big = vec![("Utilization", pct(u))];
                 if let Some(f) = intel_clock(c) {
@@ -761,6 +763,13 @@ impl Sys {
                 }
                 d.big.extend([("3D", pct(of("render"))), ("Video", pct(of("video"))), ("Copy", pct(of("copy")))]);
                 d.small = vec![("PCI", c.pci.clone()), ("Counts", "own processes".into())];
+            }
+        }
+        // Two equal cards are told apart by their numbers.
+        let names: Vec<String> = self.devices.iter().filter(|d| d.kind == Kind::Gpu).map(|d| d.title.clone()).collect();
+        for d in self.devices.iter_mut().filter(|d| d.kind == Kind::Gpu) {
+            if names.iter().filter(|n| **n == d.title).count() > 1 {
+                d.title = format!("{} #{}", d.title, d.lines[0].trim_start_matches("GPU "));
             }
         }
     }
@@ -841,9 +850,15 @@ mod tests {
         s.cards = vec![(Card { pci: c.pci.clone(), node: node.clone(), vendor: c.vendor.clone(), name: c.name.clone() }, Source::of(&c))];
         s.gpus(1.0, &[], "", true);
         let d = &s.devices[0];
+        assert_eq!((d.title.as_str(), d.lines[0].as_str()), ("Navi", "GPU 0"));
         assert_eq!((d.model.as_str(), d.lines[1].as_str(), d.off, d.graphs.len()), ("Navi", "37% (51 °C)", false, 2));
         assert!(d.big.contains(&("Memory", "4.00 GiB / 16.0 GiB".into())) && d.big.contains(&("Power", "87.0 W".into())));
         assert!(d.small.contains(&("Driver", "amdgpu".into())));
+        let twin = Card { pci: "0000:04:00.0".into(), node: node.clone(), vendor: c.vendor.clone(), name: c.name.clone() };
+        s.cards.push((twin.clone(), Source::of(&twin)));
+        s.gpus(1.0, &[], "", true);
+        s.gpus(1.0, &[], "", true);
+        assert_eq!((s.devices[0].title.as_str(), s.devices[1].title.as_str()), ("Navi #0", "Navi #1"));
         std::fs::write(format!("{node}/device/power/runtime_status"), "suspended").unwrap();
         s.gpus(1.0, &[], "", true);
         assert_eq!((s.devices[0].off, s.devices[0].lines[1].as_str()), (true, "Asleep"));

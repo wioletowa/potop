@@ -2,6 +2,7 @@
   lib,
   rustPlatform,
   hwdata,
+  libdrm,
 }:
 let
   manifest = lib.importTOML ../Cargo.toml;
@@ -23,6 +24,7 @@ rustPlatform.buildRustPackage {
 
   # Names of graphics cards.
   env.POTOP_PCI_IDS = "${hwdata}/share/hwdata/pci.ids";
+  env.POTOP_AMD_IDS = "${libdrm}/share/libdrm/amdgpu.ids";
 
   meta = {
     inherit (manifest.package) description;
