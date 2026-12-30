@@ -84,6 +84,8 @@ enum Item {
 }
 
 const TEXT_MS: u128 = 500;
+/// The first numbers come sooner: until then there is nothing to show.
+const FIRST_MS: u128 = 300;
 const SLOW_MS: u128 = 1000;
 
 const OVERVIEW: usize = 0;
@@ -251,11 +253,12 @@ impl App {
         let since = |t: Option<Instant>| t.map_or(1.0, |t| (now - t).as_secs_f64()).max(0.01);
         let passed = |t: Option<Instant>, ms: u128| t.is_none_or(|t| (now - t).as_millis() + 20 >= ms);
         let mut ids = vec![];
+        // Not a reason to count percentages anew: over a few milliseconds one busy moment looks like 100%.
         let news = self.sys.news();
         if now >= self.next_data || news {
             let t = Tick {
                 dt: since(self.last), dt_text: since(self.last_text), dt_slow: since(self.last_slow),
-                text: news || passed(self.last_text, TEXT_MS), slow: news || passed(self.last_slow, SLOW_MS),
+                text: passed(self.last_text, if self.sys.loads.iter().any(|l| l.is_nan()) { FIRST_MS } else { TEXT_MS }), slow: news || passed(self.last_slow, SLOW_MS),
             };
             self.last = Some(now);
             if t.slow {
@@ -1067,7 +1070,14 @@ impl App {
 
     fn plot(&self, s: &mut Screen, r: Rect, g: &Graph, color: u32, bg: u32, mini: bool) -> View {
         let v = g.view((r.w * 2).max(1) as usize, self.set.interval);
-        plot(s, r, &v, color, bg, self.theme.fg, self.set.style, mini);
+        let t = &self.theme;
+        // Only the processor has a colour for trouble; numbered colours have no shades between them.
+        let shade = if color == t.dev[Kind::Cpu as usize] {
+            Shade { base: color, warn: t.warn, hot: t.hot, smooth: self.native != Native::Numbers }
+        } else {
+            Shade::flat(color)
+        };
+        plot(s, r, &v, shade, bg, t.fg, self.set.style, mini);
         v
     }
 
@@ -1236,7 +1246,8 @@ impl App {
                 let on = mix(c, t.fg, k as f32 / len as f32 * 0.4);
                 s.text(x + 3 + k, y, "■", if full { on } else { t.sel }, false);
             }
-            s.text(x + 3 + len, y, &format!("{:>4.0}%", v * 100.0), if busy { c } else { t.fg }, busy);
+            let number = if v.is_nan() { "    …".into() } else { format!("{:>4.0}%", v * 100.0) };
+            s.text(x + 3 + len, y, &number, if busy { c } else { t.fg }, busy);
         }
     }
 
@@ -1561,15 +1572,40 @@ fn details(s: &mut Screen, d: &Device, t: &Theme, r: Rect, gap: Option<i32>) {
     }
 }
 
+/// Colour of a graph by height.
+#[derive(Clone, Copy)]
+struct Shade {
+    base: u32,
+    warn: u32,
+    hot: u32,
+    smooth: bool,
+}
+
+impl Shade {
+    fn flat(c: u32) -> Self {
+        Shade { base: c, warn: c, hot: c, smooth: false }
+    }
+    /// `h`: 0 at the bottom, 1 at the top.
+    fn at(&self, h: f32) -> u32 {
+        if !self.smooth {
+            return if h >= 0.9 { self.hot } else if h >= 0.7 { self.warn } else { self.base };
+        }
+        if h < 0.65 {
+            mix(self.base, self.warn, (h - 0.4) / 0.25)
+        } else {
+            mix(self.warn, self.hot, (h - 0.65) / 0.25)
+        }
+    }
+}
+
 /// Filled line graph. Braille dots carry the line, cell backgrounds carry the fill.
 #[allow(clippy::too_many_arguments)]
-fn plot(s: &mut Screen, r: Rect, g: &View, color: u32, bg: u32, fg: u32, style: usize, mini: bool) {
+fn plot(s: &mut Screen, r: Rect, g: &View, shade: Shade, bg: u32, fg: u32, style: usize, mini: bool) {
     s.fill(r, bg);
     if r.w < 1 || r.h < 1 {
         return;
     }
     let (gx, gy) = ((r.w / 10).max(6), (r.h / 8).max(2));
-    let fill = mix(bg, color, 0.42);
     let (dw, dh) = (r.w * 2, r.h * 4);
     let mut busy = vec![0u8; (r.w * r.h) as usize];
     for (k, data) in g.curves.iter().enumerate() {
@@ -1592,6 +1628,7 @@ fn plot(s: &mut Screen, r: Rect, g: &View, color: u32, bg: u32, fg: u32, style: 
             let level = (a.2 + b.2) / 2.0;
             for row in 0..r.h {
                 let cov = (level - row as f32).clamp(0.0, 1.0);
+                let color = shade.at((row as f32 + 0.5) / r.h as f32);
                 let Some(c) = s.at(r.x + cx, r.y + r.h - 1 - row) else { continue };
                 let b = &mut busy[(row * r.w + cx) as usize];
                 if style == 2 && k == 0 {
@@ -1602,7 +1639,7 @@ fn plot(s: &mut Screen, r: Rect, g: &View, color: u32, bg: u32, fg: u32, style: 
                     continue;
                 }
                 if style == 0 && k == 0 {
-                    c.bg = mix(bg, fill, cov);
+                    c.bg = mix(bg, mix(bg, color, 0.42), cov);
                 }
                 let mut bits = 0u8;
                 for (a, p) in pair.iter().enumerate() {
@@ -1635,6 +1672,7 @@ fn plot(s: &mut Screen, r: Rect, g: &View, color: u32, bg: u32, fg: u32, style: 
             let (v, h) = ((cx + 1) % gx == 0, (r.h - cy) % gy == 0);
             if let Some(c) = s.at(r.x + cx, r.y + cy).filter(|c| c.ch == ' ' && (v || h)) {
                 c.ch = if v && h { '┼' } else if v { '│' } else { '─' };
+                let color = if c.bg == bg { shade.base } else { shade.at((r.h - cy) as f32 / r.h as f32 - 0.5 / r.h as f32) };
                 c.fg = mix(c.bg, color, 0.22);
             }
         }
@@ -1783,7 +1821,7 @@ mod tests {
                 let curve = (0..80).map(|i| (i >= 80 - known).then_some(0.46)).collect();
                 let v = View { max: 1.0, top: String::new(), span: String::new(), curves: vec![curve] };
                 let mut s = Screen::new(40, 8, true);
-                plot(&mut s, r, &v, 0x2a7de1, 0, 0xffffff, style, true);
+                plot(&mut s, r, &v, Shade::flat(0x2a7de1), 0, 0xffffff, style, true);
                 let column = |s: &mut Screen, x| (0..8).map(|y| *s.at(x, y).unwrap()).map(|c| (c.ch, c.fg, c.bg)).collect::<Vec<_>>();
                 let mut kinds: Vec<_> = (0..40).map(|x| column(&mut s, x)).collect();
                 kinds.dedup();
@@ -1910,6 +1948,24 @@ mod tests {
         }
         // The whole bar, not only its end.
         assert!((5..45).all(|x| s.at(x, 3).unwrap().fg >> 16 > 0xe0));
+    }
+    #[test]
+    fn higher_is_redder() {
+        let hot = |c: u32| (c >> 16 & 255) as i32 - (c & 255) as i32;
+        let t = theme::BLACK;
+        for smooth in [true, false] {
+            let sh = Shade { base: t.dev[0], warn: t.warn, hot: t.hot, smooth };
+            assert_eq!((sh.at(0.1), sh.at(0.95)), (t.dev[0], t.hot));
+            let v = View { max: 1.0, top: String::new(), span: String::new(), curves: vec![vec![Some(1.0); 20]] };
+            for style in 0..3 {
+                let mut s = Screen::new(10, 20, true);
+                plot(&mut s, Rect::new(0, 0, 10, 20), &v, sh, 0, 0xffffff, style, true);
+                let of = |c: &crate::term::Cell| if style == 0 { c.bg } else { c.fg };
+                let (top, bottom) = (of(s.at(3, 1).unwrap()), of(s.at(3, 18).unwrap()));
+                assert!(hot(top) > 60 && hot(bottom) < -40, "style {style}: {top:06x} over {bottom:06x}");
+            }
+        }
+        assert_eq!(Shade::flat(7).at(1.0), 7);
     }
     #[test]
     fn btop_keys() {

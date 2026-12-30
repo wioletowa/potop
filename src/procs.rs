@@ -109,7 +109,8 @@ pub struct Procs {
 
 /// Time per tick given to exact memory readings: the kernel walks page tables for each.
 const BUDGET: Duration = Duration::from_millis(15);
-const FIRST_BUDGET: Duration = Duration::from_millis(400);
+/// At the start everything is due. In portions, or potop itself would keep a core busy; the largest go first.
+const FIRST_BUDGET: Duration = Duration::from_millis(50);
 
 impl Procs {
     /// True while CPU shares or exact memory are not there yet, so the next tick should come sooner.

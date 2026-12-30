@@ -143,6 +143,9 @@ fn device<'a>(v: &'a mut Vec<Device>, kind: Kind, key: &str, graphs: &[(&'static
 }
 
 fn pct(v: f64) -> String {
+    if v.is_nan() {
+        return "…".into();
+    }
     format!("{:.0}%", v * 100.0)
 }
 fn temp(t: Option<f64>) -> String {
@@ -360,7 +363,7 @@ impl Sys {
         let now: Vec<_> = stat.lines().take_while(|l| l.starts_with("cpu")).map(cpu_times).collect();
         let first = self.cpu_prev.fast.len() != now.len();
         if first {
-            self.cpu_prev = Rate { fast: now.clone(), slow: vec![(0, 0); now.len()] };
+            self.cpu_prev = Rate { fast: now.clone(), slow: now.clone() };
         }
         let load = |i: usize, old: &[(u64, u64)]| {
             let d = now[i].0.saturating_sub(old[i].0);
@@ -390,8 +393,10 @@ impl Sys {
             self.cpu_prev.fast = now;
             return;
         }
-        let u = load(0, &self.cpu_prev.slow);
-        self.loads = (1..now.len()).map(|i| load(i, &self.cpu_prev.slow)).collect();
+        // Nothing to compare with yet. The counters alone would give the average since boot.
+        let known = |v: f64| if first { f64::NAN } else { v };
+        let u = known(load(0, &self.cpu_prev.slow));
+        self.loads = (1..now.len()).map(|i| known(load(i, &self.cpu_prev.slow))).collect();
         d.title = "CPU".into();
         d.model.clone_from(&self.cpu_name);
         d.lines = [self.cpu_name.clone(), pct(u) + &temp(t)];
@@ -850,9 +855,11 @@ mod tests {
         let me = [std::process::id() as i32];
         let t = Tick { dt: 1.0, dt_text: 1.0, dt_slow: 1.0, text: true, slow: true };
         s.tick(t, &me, "cpu", true);
+        assert!(s.loads.iter().all(|l| l.is_nan()) && s.devices[0].lines[1].starts_with('…'), "no average since boot");
         s.tick(Tick { text: false, slow: false, dt: 0.1, ..t }, &me, "cpu", true);
         s.tick(t, &me, "cpu", true);
         assert!(s.devices[0].kind == Kind::Cpu && s.devices[1].kind == Kind::Mem);
+        assert!(s.loads.iter().all(|l| !l.is_nan()));
         assert!(s.devices.iter().all(|d| d.graphs.iter().flat_map(|g| &g.series).flatten().all(|v| v.is_finite())));
     }
 }
