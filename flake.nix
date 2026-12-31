@@ -23,30 +23,8 @@
         potop = final.callPackage ./nix/package.nix { };
       };
 
-      nixosModules.default =
-        {
-          config,
-          lib,
-          pkgs,
-          ...
-        }:
-        let
-          cfg = config.programs.potop;
-        in
-        {
-          options.programs.potop = {
-            enable = lib.mkEnableOption "potop, a system monitor for the terminal";
-            package = lib.mkOption {
-              type = lib.types.package;
-              default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-              defaultText = lib.literalExpression "potop.packages.\${system}.default";
-              description = "The potop package to install.";
-            };
-          };
-          # SMART data needs services.udisks2, ending other users' processes needs security.polkit.
-          # Both are left as the system has them: without them potop only shows less.
-          config = lib.mkIf cfg.enable { environment.systemPackages = [ cfg.package ]; };
-        };
+      nixosModules.default = import ./nix/nixos-module.nix self;
+      homeModules.default = import ./nix/hm-module.nix self;
 
       checks = forAll (pkgs: {
         inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) potop;

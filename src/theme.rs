@@ -204,7 +204,12 @@ impl Settings {
         )
     }
     pub fn load() -> Self {
-        Self::parse(&std::fs::read_to_string(dir().join("config")).unwrap_or_default())
+        // The user's own file, or else the first system-wide one.
+        let system = std::env::var("XDG_CONFIG_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or("/etc/xdg".into());
+        let text = std::iter::once(config_home())
+            .chain(std::env::split_paths(&system).filter(|p| p.is_absolute()))
+            .find_map(|d| std::fs::read_to_string(d.join("potop/config")).ok());
+        Self::parse(&text.unwrap_or_default())
     }
     pub fn save(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(dir())?;
