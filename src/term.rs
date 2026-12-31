@@ -239,10 +239,24 @@ impl Screen {
 fn to256(r: u32, g: u32, b: u32) -> u32 {
     let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
     if hi - lo < 12 {
-        return if hi < 8 { 16 } else if lo > 246 { 231 } else { 232 + ((hi + lo) / 2 - 8) * 23 / 238 };
+        return if hi < 8 { 16 } else if lo > 246 { 231 } else { 232 + ((hi + lo) / 2).saturating_sub(8) * 23 / 238 };
     }
     let q = |v: u32| if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 };
     16 + 36 * q(r) + 6 * q(g) + q(b)
+}
+
+#[cfg(test)]
+mod to256_tests {
+    #[test]
+    fn every_colour_fits() {
+        for r in 0..=255 {
+            for g in 0..=255 {
+                for b in 0..=255 {
+                    assert!((16..=255).contains(&super::to256(r, g, b)));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
